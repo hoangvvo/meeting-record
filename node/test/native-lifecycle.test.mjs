@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join, relative } from "node:path";
@@ -338,6 +339,42 @@ test("silent packets keep both tracks live and preserve their metadata", async (
   assert.equal(recording.microphone.availability, api.TrackAvailability.Live);
   assert.equal(recording.state, api.CaptureState.Recording);
   assert.equal(native.testStats().stops, 0);
+});
+
+test("muted tracks deliver silence to readers and the mix", async () => {
+  native.testConfigure({ initialPackets: 1, tailPackets: 0 });
+  const recording = await start(undefined, {
+    microphone: api.MicrophoneSource.Default,
+    mix: { sampleRate: 48000 },
+    systemAudioMuted: true,
+    microphoneMuted: true,
+  });
+  const { systemAudio, microphone, mixedAudio } = recording;
+  const raw = [];
+  const mic = [];
+  const mixed = [];
+  systemAudio.on("data", (chunk) => raw.push(chunk));
+  microphone.on("data", (chunk) => mic.push(chunk));
+  mixedAudio.on("data", (chunk) => mixed.push(chunk));
+  const ended = once(mixedAudio, "end");
+
+  assert.equal(systemAudio.muted, true);
+  assert.equal(microphone.muted, true);
+  native.testAudio({ index: 1 });
+  systemAudio.setMuted(false);
+  native.testAudio({ index: 2 });
+  await until(() => raw.length === 3 && mic.length === 1);
+  await recording.stopRecording();
+  await ended;
+
+  const pcm = Buffer.concat(mixed);
+  assert.ok(raw[0].pcm.equals(Buffer.alloc(raw[0].pcm.length)));
+  assert.ok(mic[0].pcm.equals(Buffer.alloc(mic[0].pcm.length)));
+  assert.ok(raw[1].pcm.equals(Buffer.alloc(raw[1].pcm.length)));
+  assert.equal(raw[2].pcm.readFloatLE(0), 0.25);
+  assert.equal(pcm.readInt16LE(0), 0);
+  assert.equal(pcm.readInt16LE(pcm.length - 4), 5792);
+  assert.equal(systemAudio.muted, false);
 });
 
 test("track events retain order and update state before notifying consumers", async () => {

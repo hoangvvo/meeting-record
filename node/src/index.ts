@@ -142,6 +142,10 @@ export interface CaptureOptions {
   microphone?: MicrophoneSource;
   /** Optional microphone effects. All default off; requires microphone. */
   microphoneProcessing?: MicrophoneProcessing;
+  /** Start the system audio track muted. Default false. */
+  systemAudioMuted?: boolean;
+  /** Start the microphone track muted. Default false. */
+  microphoneMuted?: boolean;
   /** Additional mono s16le output, aligned and resampled to the requested rate. */
   mix?: MixedAudioOptions;
   /** Aborting stops capture, including a pending start. */
@@ -197,6 +201,8 @@ interface NativeBinding {
       systemWide?: true;
       mono: boolean;
       microphone: number;
+      systemAudioMuted: boolean;
+      microphoneMuted: boolean;
       allowSystemAudioFallback?: boolean;
     },
     systemAudio: (pcm: Buffer, info: NativeAudioInfo) => void,
@@ -210,6 +216,7 @@ interface NativeBinding {
   captureStop(): Promise<void>;
   capturePause(): void;
   captureResume(): void;
+  captureSetTrackMuted(microphone: boolean, muted: boolean): void;
   captureSetConsumerReady(microphone: boolean, ready: boolean): void;
 }
 let cachedNative: NativeBinding | undefined;
@@ -481,6 +488,9 @@ export interface AudioTrack<
   readonly droppedSamples: number;
   /** True when none of this track's sources are available. */
   readonly interrupted: boolean;
+  readonly muted: boolean;
+  /** Emits silent PCM while muted, preserving packet timing and format. */
+  setMuted(muted: boolean): void;
 }
 
 export interface SystemAudioTrack extends AudioTrack<SystemAudioTrackEvents> {
@@ -553,14 +563,16 @@ abstract class AudioTrackImpl extends Readable implements AudioTrack {
   #consumerReady = true;
   #mixReady = true;
   #mixConsumer: ((chunk: AudioChunk) => void) | undefined;
+  #muted: boolean;
   #finished = false;
   #availability: TrackAvailability = TrackAvailability.Live;
 
-  constructor(sampleRate: number, channels: number, microphone: boolean) {
+  constructor(sampleRate: number, channels: number, microphone: boolean, muted: boolean) {
     super({ objectMode: true, highWaterMark: 32 });
     this.#sampleRate = sampleRate;
     this.#channels = channels;
     this.#microphone = microphone;
+    this.#muted = muted;
   }
 
   /** Required by Readable; data arrives from the native side, not on demand. */
@@ -573,6 +585,16 @@ abstract class AudioTrackImpl extends Readable implements AudioTrack {
 
   setMixConsumer(consumer: ((chunk: AudioChunk) => void) | undefined): void {
     this.#mixConsumer = consumer;
+  }
+
+  get muted(): boolean {
+    return this.#muted;
+  }
+
+  setMuted(muted: boolean): void {
+    if (this.#finished || this.#muted === muted) return;
+    getNative().captureSetTrackMuted(this.#microphone, muted);
+    this.#muted = muted;
   }
 
   setMixReady(ready: boolean): void {
@@ -660,8 +682,8 @@ abstract class AudioTrackImpl extends Readable implements AudioTrack {
 class SystemAudioTrackImpl extends AudioTrackImpl implements SystemAudioTrack {
   #captureInfo: CaptureInfo;
 
-  constructor(sampleRate: number, channels: number, captureInfo: CaptureInfo) {
-    super(sampleRate, channels, false);
+  constructor(sampleRate: number, channels: number, captureInfo: CaptureInfo, muted: boolean) {
+    super(sampleRate, channels, false, muted);
     this.#captureInfo = captureSnapshot(captureInfo);
   }
 
@@ -681,8 +703,13 @@ class SystemAudioTrackImpl extends AudioTrackImpl implements SystemAudioTrack {
 class MicrophoneTrackImpl extends AudioTrackImpl implements MicrophoneTrack {
   #deviceName?: string;
 
-  constructor(sampleRate: number, channels: number, deviceName: string | undefined) {
-    super(sampleRate, channels, true);
+  constructor(
+    sampleRate: number,
+    channels: number,
+    deviceName: string | undefined,
+    muted: boolean,
+  ) {
+    super(sampleRate, channels, true, muted);
     this.#deviceName = deviceName;
   }
 
@@ -720,14 +747,14 @@ class CaptureSessionImpl implements CaptureSession {
     this.#microphone = microphone;
     this.#signal = signal;
     signal?.addEventListener("abort", this.#onAbort, { once: true });
-    this.mixedAudio = mix
-      ? new MixedAudioImpl(
-          mix.sampleRate,
-          systemAudio,
-          microphone,
-          new (getNative().PcmMixer)(mix.sampleRate, microphone ? 2 : 1),
-        )
-      : undefined;
+    if (mix) {
+      const sources = microphone ? [systemAudio, microphone] : [systemAudio];
+      this.mixedAudio = new MixedAudioImpl(
+        mix.sampleRate,
+        sources,
+        new (getNative().PcmMixer)(mix.sampleRate, sources.length),
+      );
+    }
   }
 
   pushEvent(event: NativeTrackEvent): void {
@@ -876,6 +903,11 @@ async function startCapture(
   ) {
     throw new TypeError("mix sampleRate must be a positive integer");
   }
+  for (const key of ["systemAudioMuted", "microphoneMuted"] as const) {
+    if (options[key] !== undefined && typeof options[key] !== "boolean") {
+      throw new TypeError(`${key} must be a boolean`);
+    }
+  }
   let processing = 0;
   if (options.microphoneProcessing !== undefined) {
     const settings = options.microphoneProcessing;
@@ -940,11 +972,14 @@ async function startCapture(
   };
 
   try {
+    const { systemAudioMuted = false, microphoneMuted = false } = options;
     const formats = await native.captureStart(
       {
         ...nativeTarget,
         allowSystemAudioFallback: options.allowSystemAudioFallback ?? true,
         mono: options.mono ?? true,
+        systemAudioMuted,
+        microphoneMuted,
         microphone:
           processing |
           (options.microphone === MicrophoneSource.Auto
@@ -965,12 +1000,14 @@ async function startCapture(
       formats.systemAudio.sampleRate,
       formats.systemAudio.channels,
       formats.captureInfo,
+      systemAudioMuted,
     );
     const microphone = formats.microphone
       ? new MicrophoneTrackImpl(
           formats.microphone.sampleRate,
           formats.microphone.channels,
           formats.microphone.deviceName || undefined,
+          microphoneMuted,
         )
       : undefined;
     const recording = new CaptureSessionImpl(systemAudio, microphone, options.mix, options.signal);

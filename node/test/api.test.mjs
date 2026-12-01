@@ -28,6 +28,13 @@ test("invalid public inputs use TypeError without starting capture", async () =>
     MeetingRecord.capture.start({ type: "system" }, { mix: { sampleRate: 0 } }),
     TypeError,
   );
+  await assert.rejects(
+    MeetingRecord.capture.start(
+      { type: "system" },
+      { mix: { sampleRate: 24_000 }, systemAudioMuted: "yes" },
+    ),
+    /systemAudioMuted must be a boolean/,
+  );
   assertCaptureInactive();
 });
 

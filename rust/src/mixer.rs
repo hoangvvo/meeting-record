@@ -31,14 +31,6 @@ impl PcmMixer {
         );
     }
 
-    pub(crate) fn set_muted(&mut self, source: usize, muted: bool) {
-        assert_eq!(
-            unsafe { sys::mrec_pcm_mixer_set_muted(self.0.as_ptr(), source as u32, muted as i32) },
-            0,
-            "audio mixer mute failed"
-        );
-    }
-
     pub(crate) fn finish_segment(&mut self) {
         assert_eq!(
             unsafe { sys::mrec_pcm_mixer_finish_segment(self.0.as_ptr()) },
@@ -131,15 +123,14 @@ mod tests {
     }
 
     #[test]
-    fn aligns_rates_mutes_microphone_and_removes_pause() {
+    fn aligns_rates_and_removes_pause() {
         let mut mixer = PcmMixer::new(24_000, 2);
         mixer.write(1, &chunk(vec![0.5; 240], 1, 24_000.0, 0));
         mixer.write(0, &chunk(vec![0.25; 480], 1, 48_000.0, 0));
         mixer.finish_segment();
-        mixer.set_muted(1, true);
         mixer.restart();
         mixer.write(0, &chunk(vec![0.25; 960], 1, 48_000.0, 60_000_000_000));
-        mixer.write(1, &chunk(vec![0.5; 480], 1, 24_000.0, 60_000_000_000));
+        mixer.write(1, &chunk(vec![0.0; 480], 1, 24_000.0, 60_000_000_000));
         mixer.finish_segment();
         let samples = drain(&mut mixer);
         assert_eq!(samples.len(), 720);

@@ -33,7 +33,7 @@ public:
   /* Realtime-safe: no allocation, no locks. */
   bool Write(const float *data, uint32_t frame_count, uint32_t channels,
              double sample_rate, uint64_t host_time_ns,
-             const std::atomic<bool> *paused) {
+             const std::atomic<bool> *paused, bool muted) {
     const size_t count = static_cast<size_t>(frame_count) * channels;
     if (writing_.test_and_set(std::memory_order_acquire)) {
       dropped_pending_.fetch_add(count, std::memory_order_relaxed);
@@ -58,7 +58,7 @@ public:
     }
 
     for (size_t i = 0; i < count; i++) {
-      buffer_[(head + i) & mask_] = data[i];
+      buffer_[(head + i) & mask_] = muted ? 0.f : data[i];
     }
     packets_[packet_head & packet_mask_] = {
         head, count, frame_count, channels, sample_rate, host_time_ns,
@@ -174,6 +174,7 @@ struct TrackContext {
   std::atomic<double> sample_rate{0};
   std::atomic<uint32_t> channels{0};
   std::atomic<bool> active{false};
+  std::atomic<bool> muted{false};
   std::atomic<bool> delivery_enabled{false};
   std::atomic<bool> wake_pending{false};
   CaptureContext *capture = nullptr;
@@ -235,7 +236,8 @@ void OnAudio(const float *frames, uint32_t frame_count, uint32_t channels,
   track->sample_rate.store(sample_rate, std::memory_order_relaxed);
   track->channels.store(channels, std::memory_order_relaxed);
   track->ring.Write(frames, frame_count, channels, sample_rate, host_time_ns,
-                    &track->capture->paused);
+                    &track->capture->paused,
+                    track->muted.load(std::memory_order_acquire));
 
   if (track->delivery_enabled.load(std::memory_order_acquire) &&
       track->ring.HasData()) {
@@ -640,11 +642,13 @@ Napi::Value CaptureStart(const Napi::CallbackInfo &info) {
   }
 
   g_capture = std::make_unique<CaptureContext>(pid, microphone);
+  g_capture->system_audio.muted.store(opts.Get("systemAudioMuted").ToBoolean().Value());
   g_capture->system_audio.tsfn = Napi::ThreadSafeFunction::New(
       env, on_system_audio, "mrec-system-audio", 1, 1);
   g_capture->system_audio.callback = Napi::Persistent(on_system_audio);
   g_capture->system_audio.active.store(true);
   if (microphone) {
+    g_capture->microphone->muted.store(opts.Get("microphoneMuted").ToBoolean().Value());
     g_capture->microphone->tsfn = Napi::ThreadSafeFunction::New(
         env, info[2].As<Napi::Function>(), "mrec-microphone", 1, 1);
     g_capture->microphone->callback = Napi::Persistent(info[2].As<Napi::Function>());
@@ -731,6 +735,13 @@ Napi::Value CaptureSetConsumerReady(const Napi::CallbackInfo &info) {
   return info.Env().Undefined();
 }
 
+Napi::Value CaptureSetTrackMuted(const Napi::CallbackInfo &info) {
+  if (auto *track = CurrentTrack(info[0].ToBoolean().Value())) {
+    track->muted.store(info[1].ToBoolean().Value(), std::memory_order_release);
+  }
+  return info.Env().Undefined();
+}
+
 Napi::Value IsRunning(const Napi::CallbackInfo &info) {
   return Napi::Boolean::New(info.Env(), g_capture != nullptr || mrec_is_running() != 0);
 }
@@ -800,6 +811,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("captureStop", Napi::Function::New(env, CaptureStop));
   exports.Set("capturePause", Napi::Function::New(env, CapturePause));
   exports.Set("captureResume", Napi::Function::New(env, CaptureResume));
+  exports.Set("captureSetTrackMuted", Napi::Function::New(env, CaptureSetTrackMuted));
   exports.Set("captureSetConsumerReady",
               Napi::Function::New(env, CaptureSetConsumerReady));
   exports.Set("isRunning", Napi::Function::New(env, IsRunning));

@@ -105,15 +105,14 @@ void Boundaries() {
   assert(mrec_pcm_mixer_finish_segment(mixer.get()) == 0);
   assert(Drain(mixer) == std::vector<int16_t>(160, 24575));
 }
-void MixAndMute() {
+void MixAndRestart() {
   auto mixer = Create(24000, 2);
   Write(mixer, std::vector<float>(240, 0.5f), 24000, 0, 1, 1);
   Write(mixer, std::vector<float>(480, 0.25f), 48000);
   assert(mrec_pcm_mixer_finish_segment(mixer.get()) == 0);
-  assert(mrec_pcm_mixer_set_muted(mixer.get(), 1, 1) == 0);
   assert(mrec_pcm_mixer_restart(mixer.get()) == 0);
   Write(mixer, std::vector<float>(960, 0.25f), 48000, 60000000000);
-  Write(mixer, std::vector<float>(480, 0.5f), 24000, 60000000000, 1, 1);
+  Write(mixer, std::vector<float>(480, 0), 24000, 60000000000, 1, 1);
   assert(mrec_pcm_mixer_finish_segment(mixer.get()) == 0);
   const auto result = Drain(mixer);
   assert(result.size() == 720);
@@ -167,7 +166,7 @@ int main() {
   Resampling();
   Aliases();
   Boundaries();
-  MixAndMute();
+  MixAndRestart();
   ClockAndSilence();
   EncodingAndValidation();
   puts("shared PCM mixer tests passed");

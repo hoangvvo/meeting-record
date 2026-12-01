@@ -16,8 +16,6 @@ export interface MixedAudioOptions {
 export interface MixedAudio extends TypedReadable<MixedAudioEvents> {
   readonly sampleRate: number;
   readonly channels: 1;
-  /** Affects the mixed output only; the raw microphone track stays available. */
-  setMicrophoneMuted(muted: boolean): void;
 }
 
 export interface MixSource {
@@ -29,7 +27,6 @@ export interface MixSource {
 export interface NativePcmMixer {
   write(source: number, chunk: AudioChunk): void;
   read(): { pcm: Buffer; level: number } | null;
-  setMuted(source: number, muted: boolean): void;
   finishSegment(): void;
   restart(): void;
   close(): void;
@@ -49,15 +46,10 @@ export class MixedAudioImpl extends Readable implements MixedAudio {
   #paused = false;
   #finished = false;
 
-  constructor(
-    sampleRate: number,
-    systemAudio: MixSource,
-    microphone: MixSource | undefined,
-    mixer: NativePcmMixer,
-  ) {
+  constructor(sampleRate: number, sources: MixSource[], mixer: NativePcmMixer) {
     super({ highWaterMark: sampleRate * 2 });
     this.sampleRate = sampleRate;
-    this.#sources = microphone ? [systemAudio, microphone] : [systemAudio];
+    this.#sources = sources;
     this.#mixer = mixer;
     for (const [index, source] of this.#sources.entries()) {
       source.setMixConsumer((chunk) => {
@@ -91,10 +83,6 @@ export class MixedAudioImpl extends Readable implements MixedAudio {
       source.setMixReady(true);
     }
     callback(error);
-  }
-
-  setMicrophoneMuted(muted: boolean): void {
-    if (!this.destroyed && this.#sources.length > 1) this.#mixer.setMuted(1, muted);
   }
 
   pauseCapture(): void {

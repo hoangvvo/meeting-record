@@ -61,6 +61,8 @@ await delay(10_000);
 await appRecording.stopRecording();
 ```
 
+Call `appRecording.systemAudio.setMuted(true)` to mute playback or `appRecording.microphone?.setMuted(true)` to mute the microphone. A muted track delivers silence to its listeners and to the mix. Use `systemAudioMuted` or `microphoneMuted` in the capture options to start a track muted.
+
 Scan for meetings or watch for changes.
 
 ```ts

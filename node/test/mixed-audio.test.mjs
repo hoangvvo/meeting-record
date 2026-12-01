@@ -5,13 +5,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { MixedAudioImpl } from "../dist/mixed-audio.js";
 import { createMixer } from "./helpers/native-mixer.mjs";
 
-function mixedAudio(sampleRate, systemAudio, microphone) {
-  return new MixedAudioImpl(
-    sampleRate,
-    systemAudio,
-    microphone,
-    createMixer(sampleRate, microphone ? 2 : 1),
-  );
+function mixedAudio(sampleRate, ...sources) {
+  return new MixedAudioImpl(sampleRate, sources, createMixer(sampleRate, sources.length));
 }
 
 class Source {
@@ -58,7 +53,6 @@ void test("destroying from a data listener releases the native mixer once", asyn
   await closed;
   assert.equal(system.consumer, undefined);
   assert.equal(microphone.consumer, undefined);
-  assert.doesNotThrow(() => mix.setMicrophoneMuted(true));
 });
 
 void test("native mixer errors close the stream and release its consumers", async () => {
@@ -72,7 +66,7 @@ void test("native mixer errors close the stream and release its consumers", asyn
   assert.equal(system.consumer, undefined);
 });
 
-void test("mix timestamp-aligned rates, mute microphone, and exclude paused time", async () => {
+void test("mix timestamp-aligned rates and exclude paused time", async () => {
   const system = new Source();
   const microphone = new Source();
   const mix = mixedAudio(24000, system, microphone);
@@ -81,10 +75,9 @@ void test("mix timestamp-aligned rates, mute microphone, and exclude paused time
   microphone.send(240, 0.5, 24000, 0n);
   system.send(480, 0.25, 48000, 0n);
   mix.pauseCapture();
-  mix.setMicrophoneMuted(true);
   mix.resumeCapture();
   system.send(960, 0.25, 48000, 60_000_000_000n);
-  microphone.send(480, 0.5, 24000, 60_000_000_000n);
+  microphone.send(480, 0, 24000, 60_000_000_000n);
   mix.finishCapture();
   await ended;
   const audio = Buffer.concat(chunks);

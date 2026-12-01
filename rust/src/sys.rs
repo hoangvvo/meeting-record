@@ -111,7 +111,6 @@ extern "C" {
         sample_rate: f64,
         host_time_ns: u64,
     ) -> i32;
-    pub fn mrec_pcm_mixer_set_muted(mixer: *mut PcmMixer, source: u32, muted: i32) -> i32;
     pub fn mrec_pcm_mixer_finish_segment(mixer: *mut PcmMixer) -> i32;
     pub fn mrec_pcm_mixer_restart(mixer: *mut PcmMixer) -> i32;
     pub fn mrec_pcm_mixer_read(

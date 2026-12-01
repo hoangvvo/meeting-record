@@ -784,6 +784,10 @@ pub struct CaptureOptions {
     pub microphone: Option<MicrophoneSource>,
     /// Microphone effects, all off by default. Requires a microphone source.
     pub microphone_processing: MicrophoneProcessing,
+    /// Start the system audio track muted. Defaults to false.
+    pub system_audio_muted: bool,
+    /// Start the microphone track muted. Defaults to false.
+    pub microphone_muted: bool,
     /// Additional timestamp-aligned mono s16le output.
     pub mix: Option<MixedAudioOptions>,
     /// Cancellation stops capture, including a pending start.
@@ -797,6 +801,8 @@ impl Default for CaptureOptions {
             allow_system_audio_fallback: true,
             microphone: None,
             microphone_processing: MicrophoneProcessing::default(),
+            system_audio_muted: false,
+            microphone_muted: false,
             mix: None,
             cancellation: None,
         }
@@ -1150,15 +1156,21 @@ impl TrackQueue {
         }
     }
 
-    fn write(&self, frames: &[f32], mut packet: PacketMeta, state: &AtomicUsize) {
+    fn write(
+        &self,
+        frames: impl ExactSizeIterator<Item = f32>,
+        mut packet: PacketMeta,
+        state: &AtomicUsize,
+    ) {
+        let sample_count = frames.len();
         if self
             .writing
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            self.dropped.fetch_add(frames.len(), Ordering::Relaxed);
+            self.dropped.fetch_add(sample_count, Ordering::Relaxed);
             self.dropped_since_read
-                .fetch_add(frames.len(), Ordering::Relaxed);
+                .fetch_add(sample_count, Ordering::Relaxed);
             return;
         }
 
@@ -1174,28 +1186,28 @@ impl TrackQueue {
         let used = head.wrapping_sub(tail);
         let packet_head = self.packet_head.load(Ordering::Relaxed);
         let packet_tail = self.packet_tail.load(Ordering::Acquire);
-        if !frames.is_empty()
-            && frames.len() <= TRACK_CAPACITY.saturating_sub(used)
+        if sample_count != 0
+            && sample_count <= TRACK_CAPACITY.saturating_sub(used)
             && packet_head.wrapping_sub(packet_tail) < TRACK_PACKET_CAPACITY
         {
-            for (offset, sample) in frames.iter().enumerate() {
-                unsafe { *self.buffer[(head + offset) & self.mask].get() = *sample };
+            for (offset, sample) in frames.enumerate() {
+                unsafe { *self.buffer[(head + offset) & self.mask].get() = sample };
             }
             packet.sample_start = head;
-            packet.sample_count = frames.len();
+            packet.sample_count = sample_count;
             packet.dropped_before = self.dropped_since_read.swap(0, Ordering::Relaxed);
             unsafe {
                 *self.packets[packet_head & self.packet_mask].get() = packet;
             }
             self.head
-                .store(head.wrapping_add(frames.len()), Ordering::Release);
+                .store(head.wrapping_add(sample_count), Ordering::Release);
             self.packet_head
                 .store(packet_head.wrapping_add(1), Ordering::Release);
             self.wake.notify_one();
         } else {
-            self.dropped.fetch_add(frames.len(), Ordering::Relaxed);
+            self.dropped.fetch_add(sample_count, Ordering::Relaxed);
             self.dropped_since_read
-                .fetch_add(frames.len(), Ordering::Relaxed);
+                .fetch_add(sample_count, Ordering::Relaxed);
         }
         self.writing.store(false, Ordering::Release);
     }
@@ -1337,6 +1349,7 @@ pub struct AudioTrack<Source> {
     channels: u32,
     queue: Arc<TrackQueue>,
     availability: Arc<AtomicUsize>,
+    muted: Arc<AtomicBool>,
     source: Source,
 }
 
@@ -1354,6 +1367,16 @@ pub type SystemAudioTrack = AudioTrack<SystemAudio>;
 pub type MicrophoneTrack = AudioTrack<Microphone>;
 
 impl<Source> AudioTrack<Source> {
+    /// Whether newly captured packets will contain silence.
+    pub fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Acquire)
+    }
+
+    /// Emits silent PCM while muted, preserving packet timing and format.
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Release);
+    }
+
     /// Initial negotiated rate, or zero while the microphone is unavailable.
     /// A recovered device may change it; each
     /// [`AudioChunk::sample_rate`] is authoritative.
@@ -1422,6 +1445,7 @@ struct TrackCallbackContext {
     queue: Arc<TrackQueue>,
     mix_queue: Option<Arc<TrackQueue>>,
     state: Arc<AtomicUsize>,
+    muted: Arc<AtomicBool>,
 }
 
 struct CaptureCallbackContexts {
@@ -1449,7 +1473,10 @@ unsafe extern "C" fn audio_trampoline(
         return;
     }
     let len = frame_count as usize * channels.max(1) as usize;
-    let samples = slice::from_raw_parts(frames, len);
+    let muted = context.muted.load(Ordering::Acquire);
+    let samples = slice::from_raw_parts(frames, len)
+        .iter()
+        .map(|&sample| if muted { 0.0 } else { sample });
     let packet = PacketMeta {
         frame_count,
         channels,
@@ -1458,7 +1485,7 @@ unsafe extern "C" fn audio_trampoline(
         segment: state >> 2,
         ..PacketMeta::default()
     };
-    context.queue.write(samples, packet, &context.state);
+    context.queue.write(samples.clone(), packet, &context.state);
     if let Some(queue) = &context.mix_queue {
         queue.write(samples, packet, &context.state);
     }
@@ -1630,6 +1657,8 @@ fn start_capture(target: CaptureTarget, options: CaptureOptions) -> Result<Captu
     let state = Arc::new(AtomicUsize::new(STATE_RECORDING));
     let system_queue = Arc::new(TrackQueue::new());
     let microphone_queue = options.microphone.map(|_| Arc::new(TrackQueue::new()));
+    let system_muted = Arc::new(AtomicBool::new(options.system_audio_muted));
+    let microphone_muted = Arc::new(AtomicBool::new(options.microphone_muted));
     let events = Arc::new(EventQueue::default());
     let system_status = Arc::new(SystemAudioStatus::default());
     let microphone_status = Arc::new(MicrophoneStatus::default());
@@ -1651,12 +1680,14 @@ fn start_capture(target: CaptureTarget, options: CaptureOptions) -> Result<Captu
             queue: Arc::clone(&system_queue),
             mix_queue: system_mix_queue,
             state: Arc::clone(&state),
+            muted: Arc::clone(&system_muted),
         }),
         microphone: microphone_queue.as_ref().map(|queue| {
             Box::new(TrackCallbackContext {
                 queue: Arc::clone(queue),
                 mix_queue: microphone_mix_queue,
                 state: Arc::clone(&state),
+                muted: Arc::clone(&microphone_muted),
             })
         }),
         events: Box::new(EventContext {
@@ -1750,6 +1781,7 @@ fn start_capture(target: CaptureTarget, options: CaptureOptions) -> Result<Captu
                 channels,
                 queue,
                 availability: Arc::clone(&microphone_status.availability),
+                muted: microphone_muted,
                 source: Microphone {
                     device_name: Arc::clone(&microphone_status.device_name),
                 },
@@ -1774,6 +1806,7 @@ fn start_capture(target: CaptureTarget, options: CaptureOptions) -> Result<Captu
                 channels: system_channels,
                 queue: system_queue,
                 availability: Arc::clone(&system_status.availability),
+                muted: system_muted,
                 source: SystemAudio { capture_info },
             },
             microphone,
@@ -1875,7 +1908,7 @@ pub mod capture {
 
 #[cfg(test)]
 mod capture_tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::{PacketMeta, TrackQueue, STATE_PAUSED, STATE_RECORDING};
 
@@ -1889,7 +1922,7 @@ mod capture_tests {
         state: &AtomicUsize,
     ) {
         queue.write(
-            frames,
+            frames.iter().copied(),
             PacketMeta {
                 frame_count,
                 channels,
@@ -1915,6 +1948,8 @@ mod capture_tests {
             let state = Arc::new(AtomicUsize::new(STATE_RECORDING));
             let system_queue = Arc::new(TrackQueue::new());
             let microphone_queue = Arc::new(TrackQueue::new());
+            let system_muted = Arc::new(AtomicBool::new(false));
+            let microphone_muted = Arc::new(AtomicBool::new(false));
             let system_status = Arc::new(super::SystemAudioStatus::default());
             let microphone_status = Arc::new(super::MicrophoneStatus::default());
             *microphone_status.device_name.lock().unwrap() = Some("Initial microphone".into());
@@ -1936,6 +1971,7 @@ mod capture_tests {
                         channels: system_channels,
                         queue: Arc::clone(&system_queue),
                         availability: Arc::clone(&system_status.availability),
+                        muted: Arc::clone(&system_muted),
                         source: super::SystemAudio { capture_info },
                     },
                     microphone: Some(super::AudioTrack {
@@ -1943,6 +1979,7 @@ mod capture_tests {
                         channels: 2,
                         queue: Arc::clone(&microphone_queue),
                         availability: Arc::clone(&microphone_status.availability),
+                        muted: Arc::clone(&microphone_muted),
                         source: super::Microphone {
                             device_name: Arc::clone(&microphone_status.device_name),
                         },
@@ -1960,11 +1997,13 @@ mod capture_tests {
                     queue: system_queue,
                     mix_queue: None,
                     state: Arc::clone(&state),
+                    muted: system_muted,
                 },
                 microphone: super::TrackCallbackContext {
                     queue: microphone_queue,
                     mix_queue: None,
                     state,
+                    muted: microphone_muted,
                 },
                 events: super::EventContext {
                     target,
@@ -2509,7 +2548,7 @@ mod capture_tests {
         state.store(4, std::sync::atomic::Ordering::Release);
         write(&queue, &[0.5], 1, 1, 48_000.0, 3, &state);
         queue.write(
-            &[1.0],
+            [1.0].into_iter(),
             PacketMeta {
                 frame_count: 1,
                 channels: 1,
@@ -2529,7 +2568,7 @@ mod capture_tests {
     }
 
     #[test]
-    fn native_callback_fans_out_independent_raw_and_mix_queues() {
+    fn native_callback_sends_the_same_samples_to_track_and_mix() {
         use super::{audio_trampoline, TrackCallbackContext};
         use std::sync::Arc;
         let state = Arc::new(AtomicUsize::new(STATE_RECORDING));
@@ -2539,22 +2578,28 @@ mod capture_tests {
             queue: Arc::clone(&raw),
             mix_queue: Some(Arc::clone(&mixed)),
             state,
+            muted: Arc::new(AtomicBool::new(false)),
         };
         let samples = [0.25, -0.5];
-        unsafe {
-            audio_trampoline(
-                samples.as_ptr(),
-                2,
-                1,
-                48_000.0,
-                42,
-                (&context as *const TrackCallbackContext).cast_mut().cast(),
-            );
+        for (muted, expected) in [(false, samples), (true, [0.0, 0.0])] {
+            context.muted.store(muted, Ordering::Release);
+            unsafe {
+                audio_trampoline(
+                    samples.as_ptr(),
+                    2,
+                    1,
+                    48_000.0,
+                    42,
+                    (&context as *const TrackCallbackContext).cast_mut().cast(),
+                );
+            }
+            for queue in [&raw, &mixed] {
+                let packet = queue.try_recv().unwrap().audio;
+                assert_eq!(packet.frames, expected);
+                assert_eq!(packet.host_time_ns, 42);
+                assert!(queue.try_recv().is_none());
+            }
         }
-        assert_eq!(raw.try_recv().unwrap().audio.frames, samples);
-        assert_eq!(mixed.try_recv().unwrap().audio.frames, samples);
-        assert!(raw.try_recv().is_none());
-        assert!(mixed.try_recv().is_none());
     }
 
     #[test]
@@ -2569,6 +2614,7 @@ mod capture_tests {
                 queue: queue.clone(),
                 mix_queue: Some(mixed.clone()),
                 state: state.clone(),
+                muted: Arc::new(AtomicBool::new(false)),
             };
             let control = CaptureControl {
                 state,

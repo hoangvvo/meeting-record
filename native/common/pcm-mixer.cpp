@@ -154,7 +154,6 @@ struct Input {
   explicit Input(uint32_t rate) : resampler(rate) {}
   MonoResampler resampler;
   std::optional<int64_t> cursor;
-  bool muted = false;
 };
 } // namespace
 
@@ -179,7 +178,6 @@ struct mrec_pcm_mixer {
     const int64_t start = *input.cursor;
     input.cursor = start + int64_t(samples.size());
     end = (std::max)(end, *input.cursor);
-    if (input.muted) return;
     for (size_t i = size_t((std::max)(int64_t(0), emitted - start)); i < samples.size(); ++i) {
       const int64_t frame = start + int64_t(i);
       auto [entry, inserted] = blocks.try_emplace(frame / block_frames);
@@ -271,11 +269,6 @@ extern "C" int32_t mrec_pcm_mixer_write(mrec_pcm_mixer *mixer, uint32_t source,
   if (!frames) return 0;
   try { return mixer->Write(source, samples, frames, channels, rate, time) ? 0 : -1; }
   catch (...) { return -2; }
-}
-extern "C" int32_t mrec_pcm_mixer_set_muted(mrec_pcm_mixer *mixer, uint32_t source, int32_t muted) {
-  if (!mixer || source >= mixer->inputs.size()) return -1;
-  mixer->inputs[source].muted = muted != 0;
-  return 0;
 }
 extern "C" int32_t mrec_pcm_mixer_finish_segment(mrec_pcm_mixer *mixer) {
   if (!mixer) return -1;

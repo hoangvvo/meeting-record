@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
@@ -36,7 +36,6 @@ struct Output {
 struct Shared {
     output: Mutex<Output>,
     wake: Condvar,
-    microphone_muted: AtomicBool,
 }
 
 /// Optional mono s16le mix. Read until `None` to consume the final tail.
@@ -59,7 +58,6 @@ impl MixedAudio {
         let shared = Arc::new(Shared {
             output: Mutex::new(Output::default()),
             wake: Condvar::new(),
-            microphone_muted: AtomicBool::new(false),
         });
         let worker_shared = Arc::clone(&shared);
         let worker_sources = sources.clone();
@@ -105,12 +103,6 @@ impl MixedAudio {
         }
     }
 
-    /// Affects newly mixed microphone samples; the raw track is unchanged.
-    pub fn set_microphone_muted(&self, muted: bool) {
-        self.shared.microphone_muted.store(muted, Ordering::Release);
-        self.shared.wake.notify_all();
-    }
-
     /// Interleaved input samples discarded by the bounded mix input queues.
     pub fn dropped_samples(&self) -> usize {
         self.sources.iter().fold(0usize, |total, source| {
@@ -138,12 +130,6 @@ fn fill_pending(sources: &[Arc<TrackQueue>], pending: &mut [Option<QueuedChunk>]
         if packet.is_none() {
             *packet = source.try_recv();
         }
-    }
-}
-
-fn update_mute(mixer: &mut PcmMixer, source_count: usize, shared: &Shared) {
-    if source_count > 1 {
-        mixer.set_muted(1, shared.microphone_muted.load(Ordering::Acquire));
     }
 }
 
@@ -195,7 +181,6 @@ fn run(
         }
         if let Some(next) = pending.iter().flatten().map(|packet| packet.segment).min() {
             if segment != Some(next) {
-                update_mute(&mut mixer, sources.len(), &shared);
                 if segment.is_some() && !flushed {
                     mixer.finish_segment();
                 }
@@ -249,14 +234,12 @@ fn run(
                     })
                     .collect();
                 order.sort_by_key(|source| pending[*source].as_ref().unwrap().audio.host_time_ns);
-                update_mute(&mut mixer, sources.len(), &shared);
                 for source in order {
                     mixer.write(source, &pending[source].take().unwrap().audio);
                 }
                 startup_complete = true;
                 continue;
             }
-            update_mute(&mut mixer, sources.len(), &shared);
             for (source, packet) in pending.iter_mut().enumerate() {
                 if packet.as_ref().is_some_and(|packet| packet.segment == next) {
                     mixer.write(source, &packet.take().unwrap().audio);
@@ -283,7 +266,6 @@ fn run(
                 continue;
             }
             if !flushed {
-                update_mute(&mut mixer, sources.len(), &shared);
                 mixer.finish_segment();
                 flushed = true;
                 continue;
@@ -321,7 +303,7 @@ mod tests {
         time: u64,
     ) {
         queue.write(
-            &vec![value; count],
+            std::iter::repeat_n(value, count),
             PacketMeta {
                 frame_count: count as u32,
                 channels: 1,
@@ -407,13 +389,12 @@ mod tests {
     }
 
     #[test]
-    fn mute_applies_to_microphone_and_reports_input_drops() {
+    fn reports_input_drops() {
         let state = Arc::new(AtomicUsize::new(0));
         let sources = vec![Arc::new(TrackQueue::new()), Arc::new(TrackQueue::new())];
         let audio = MixedAudio::new(100, sources.clone(), Arc::clone(&state)).unwrap();
-        audio.set_microphone_muted(true);
         write(&sources[0], &state, 10, 100.0, 0.25, 0);
-        write(&sources[1], &state, 10, 100.0, 0.5, 0);
+        write(&sources[1], &state, 10, 100.0, 0.0, 0);
         sources[0].dropped.store(7, Ordering::Relaxed);
         sources[1].dropped.store(11, Ordering::Relaxed);
         state.store(STATE_STOPPED, Ordering::Release);

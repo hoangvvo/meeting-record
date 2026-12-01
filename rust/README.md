@@ -80,6 +80,8 @@ thread::scope(|scope| {
 });
 ```
 
+Call `app_recording.system_audio().set_muted(true)` to mute playback. The microphone track returned by `app_recording.microphone()` exposes the same method. A muted track delivers silence to its reader and to the mix. Use `system_audio_muted` or `microphone_muted` in `CaptureOptions` to start a track muted.
+
 Scan for meetings or watch for changes.
 
 ```rust

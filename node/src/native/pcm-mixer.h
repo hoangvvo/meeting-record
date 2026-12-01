@@ -12,7 +12,6 @@ public:
     exports.Set("PcmMixer", DefineClass(env, "PcmMixer", {
         InstanceMethod("write", &NativePcmMixer::Write),
         InstanceMethod("read", &NativePcmMixer::Read),
-        InstanceMethod("setMuted", &NativePcmMixer::SetMuted),
         InstanceMethod("finishSegment", &NativePcmMixer::Finish),
         InstanceMethod("restart", &NativePcmMixer::Restart),
         InstanceMethod("close", &NativePcmMixer::Close)}));
@@ -88,14 +87,6 @@ private:
     result.Set("pcm", Napi::Buffer<uint8_t>::Copy(env, pcm, bytes));
     result.Set("level", level);
     return result;
-  }
-  Napi::Value SetMuted(const Napi::CallbackInfo &info) {
-    if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsBoolean()) {
-      Napi::TypeError::New(info.Env(), "source and mute state are required").ThrowAsJavaScriptException();
-    } else if (Check(info.Env())) {
-      Check(info.Env(), mrec_pcm_mixer_set_muted(mixer_, info[0].As<Napi::Number>().Uint32Value(), info[1].As<Napi::Boolean>().Value()));
-    }
-    return info.Env().Undefined();
   }
   Napi::Value Finish(const Napi::CallbackInfo &info) {
     if (Check(info.Env())) Check(info.Env(), mrec_pcm_mixer_finish_segment(mixer_));
